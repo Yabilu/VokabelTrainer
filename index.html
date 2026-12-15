@@ -83,6 +83,16 @@
         .stat-item { padding: 6px 4px; border-radius: 7px; color: white; font-weight: 700; font-size: 13px; }
         .stat-label { font-size: 10px; font-weight: 400; display: block; opacity: 0.92; }
         .compare-summary { font-size: 12px; color: var(--muted); text-align: center; margin-top: 6px; padding-top: 6px; border-top: 1px solid #e2e8f0; }
+
+        .modal-backdrop { position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 1000; }
+        .modal-card { background: var(--card); border-radius: 16px; padding: 20px; width: 100%; max-width: 400px; box-shadow: 0 10px 30px rgba(0,0,0,0.2); display: flex; flex-direction: column; gap: 12px; }
+        .modal-card h2 { margin: 0; font-size: 18px; }
+        .modal-card p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.45; }
+        .modal-card input[type="password"] { width: 100%; padding: 12px; font-size: 15px; border: 2px solid #cbd5e1; border-radius: 10px; outline: none; }
+        .modal-card input[type="password"]:focus { border-color: #1e293b; }
+        .modal-error { font-size: 13px; color: #b91c1c; background: #fee2e2; border: 1px solid #fca5a5; padding: 8px 10px; border-radius: 8px; }
+        .modal-actions { display: flex; gap: 8px; }
+        .modal-actions button { flex: 1; padding: 12px; }
     </style>
 </head>
 <body>
@@ -194,9 +204,23 @@
         </div>
     </div>
 
+    <div id="tokenModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tokenModalTitle">
+        <div class="modal-card">
+            <h2 id="tokenModalTitle">Sync-Token eingeben</h2>
+            <p>Bitte gib dein persönliches <b>SYNC_TOKEN</b> aus den Google-Apps-Script-Skripteigenschaften ein. Es wird nur lokal in deinem Browser gespeichert.</p>
+            <input type="password" id="tokenInput" placeholder="SYNC_TOKEN einfügen..." autocomplete="off" />
+            <div id="tokenError" class="modal-error hidden"></div>
+            <div class="modal-actions">
+                <button type="button" id="btnTokenCancel" class="btn-cancel-edit hidden" onclick="closeTokenModal()">Offline nutzen</button>
+                <button type="button" class="btn-check" onclick="submitTokenModal()">Speichern</button>
+            </div>
+        </div>
+    </div>
+
     <script>
         const API_URL = "https://script.google.com/macros/s/AKfycbyBBBayN47em1xvrqQ2nJ70xf2hQXYt_Qlz4cDeQr_Q6UW5Qk33i3joiQfYYF51JNcJ/exec";
         const CACHE_KEY = "vokabeltrainer_cache_v2";
+        const TOKEN_KEY = "vokabeltrainer_sync_token_v1";
 
         let vocab = [];
         let currentWord = null;
@@ -310,15 +334,85 @@
             }
         }
 
+        function getSyncToken() {
+            try {
+                return (localStorage.getItem(TOKEN_KEY) || "").trim();
+            } catch (e) {
+                return "";
+            }
+        }
+
+        function setSyncToken(token) {
+            try {
+                localStorage.setItem(TOKEN_KEY, String(token || "").trim());
+            } catch (e) {}
+        }
+
+        function openTokenModal(errorMsg) {
+            const modal = document.getElementById("tokenModal");
+            const input = document.getElementById("tokenInput");
+            const errBox = document.getElementById("tokenError");
+            const cancelBtn = document.getElementById("btnTokenCancel");
+            input.value = getSyncToken();
+            if (errorMsg) {
+                errBox.textContent = errorMsg;
+                errBox.classList.remove("hidden");
+            } else {
+                errBox.textContent = "";
+                errBox.classList.add("hidden");
+            }
+            cancelBtn.classList.toggle("hidden", vocab.length === 0);
+            modal.classList.remove("hidden");
+            input.focus();
+        }
+
+        function closeTokenModal() {
+            document.getElementById("tokenModal").classList.add("hidden");
+        }
+
+        function submitTokenModal() {
+            const val = document.getElementById("tokenInput").value.trim();
+            const errBox = document.getElementById("tokenError");
+            if (!val) {
+                errBox.textContent = "Bitte ein gültiges Token eingeben.";
+                errBox.classList.remove("hidden");
+                return;
+            }
+            setSyncToken(val);
+            closeTokenModal();
+            loadVocab(vocab.length > 0);
+        }
+
+        document.getElementById("tokenInput").addEventListener("keydown", function(e) {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                submitTokenModal();
+            }
+        });
+
+        function handleAuthError(msg) {
+            setStatus(vocab.length > 0 ? "Token erforderlich" : "Nicht autorisiert");
+            openTokenModal(msg || "Ungültiges oder fehlendes Sync-Token.");
+        }
+
         function initApp() {
             const cached = loadFromLocalCache();
             if (cached) {
                 vocab = cached;
                 updateStats();
                 pickNextWord();
-                loadVocab(true);
+                if (getSyncToken()) {
+                    loadVocab(true);
+                } else {
+                    openTokenModal();
+                }
             } else {
-                loadVocab(false);
+                if (getSyncToken()) {
+                    loadVocab(false);
+                } else {
+                    setStatus("Token erforderlich");
+                    openTokenModal();
+                }
             }
         }
 
@@ -328,10 +422,29 @@
         }
 
         async function loadVocab(isBackground) {
+            const token = getSyncToken();
+            if (!token) {
+                handleAuthError();
+                return;
+            }
             setStatus(isBackground ? "Aktualisiere..." : "Lade Tabelle...");
             try {
-                const response = await fetch(API_URL);
+                const response = await fetch(API_URL, {
+                    method: "POST",
+                    body: JSON.stringify({ action: "read", token: token })
+                });
+                if (response.status === 401 || response.status === 403) {
+                    handleAuthError();
+                    return;
+                }
                 const rawList = await response.json();
+                if (!Array.isArray(rawList)) {
+                    if (rawList && rawList.error) {
+                        handleAuthError(rawList.error);
+                        return;
+                    }
+                    throw new Error("Unerwartetes Antwortformat");
+                }
                 const freshVocab = rawList.map(normalizeWordItem);
 
                 if (modifiedInSession.size > 0) {
@@ -439,16 +552,26 @@
 
             setStatus("Speichert Korrektur...");
             try {
-                await fetch(API_URL, {
+                const res = await fetch(API_URL, {
                     method: "POST",
                     body: JSON.stringify({
                         action: "editWord",
+                        token: getSyncToken(),
                         oldEs: oldEs,
                         oldDe: oldDe,
                         newEs: newEs,
                         newDe: newDe
                     })
                 });
+                if (res.status === 401 || res.status === 403) {
+                    handleAuthError();
+                    return;
+                }
+                const data = await res.json().catch(() => null);
+                if (data && data.error) {
+                    handleAuthError(data.error);
+                    return;
+                }
                 setStatus("Korrektur gespeichert ✓");
             } catch (err) {
                 setStatus("Lokal korrigiert (Offline)");
@@ -577,6 +700,23 @@
             return { status: bestStatus };
         }
 
+        function createTaggedText(tagName, text) {
+            const el = document.createElement(tagName);
+            el.textContent = text;
+            return el;
+        }
+
+        function appendAudioBtn(parent) {
+            if (esToDe) return;
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn-speak-inline";
+            btn.textContent = "🔊 Anhören";
+            btn.addEventListener("click", speakSpanish);
+            parent.appendChild(document.createTextNode(" "));
+            parent.appendChild(btn);
+        }
+
         function checkTypedAnswer() {
             const rawInput = document.getElementById("userInput").value;
             if (!rawInput.trim()) {
@@ -596,30 +736,45 @@
             const detail = document.getElementById("fbDetail");
             const overrideBtn = document.getElementById("btnOverride");
 
-            const audioBtnHtml = !esToDe 
-                ? `<button type="button" class="btn-speak-inline" onclick="speakSpanish()">🔊 Anhören</button>` 
-                : "";
-
+            detail.textContent = "";
             box.className = "feedback-box";
             lastCatBeforeChange = getActiveCat(currentWord);
 
             if (result.status === "exact") {
                 box.classList.add("fb-exact");
                 title.innerText = "✓ Perfekt!";
-                detail.innerHTML = `Richtige Übersetzung: <b>${correctAnswer}</b> ${audioBtnHtml}`;
+                detail.appendChild(document.createTextNode("Richtige Übersetzung: "));
+                detail.appendChild(createTaggedText("b", correctAnswer));
+                appendAudioBtn(detail);
                 overrideBtn.classList.add("hidden");
                 applyCategoryChange(true);
             } else if (result.status === "typo") {
                 box.classList.add("fb-typo");
                 title.innerText = "⚠ Fast richtig! Tippfehler / Akzent beachten";
-                detail.innerHTML = `Deine Eingabe: <s>${rawInput}</s><br>Korrekt wäre: <b>${correctAnswer}</b> ${audioBtnHtml}<br><small>Wurde als <b>gewusst</b> gewertet.</small>`;
+                detail.appendChild(document.createTextNode("Deine Eingabe: "));
+                detail.appendChild(createTaggedText("s", rawInput));
+                detail.appendChild(document.createElement("br"));
+                detail.appendChild(document.createTextNode("Korrekt wäre: "));
+                detail.appendChild(createTaggedText("b", correctAnswer));
+                appendAudioBtn(detail);
+                detail.appendChild(document.createElement("br"));
+                const sm = document.createElement("small");
+                sm.appendChild(document.createTextNode("Wurde als "));
+                sm.appendChild(createTaggedText("b", "gewusst"));
+                sm.appendChild(document.createTextNode(" gewertet."));
+                detail.appendChild(sm);
                 overrideBtn.innerText = "Streng sein: Doch als falsch werten";
                 overrideBtn.classList.remove("hidden");
                 applyCategoryChange(true);
             } else {
                 box.classList.add("fb-wrong");
                 title.innerText = "✕ Leider falsch";
-                detail.innerHTML = `Deine Eingabe: <s>${rawInput}</s><br>Richtige Lösung: <b>${correctAnswer}</b> ${audioBtnHtml}`;
+                detail.appendChild(document.createTextNode("Deine Eingabe: "));
+                detail.appendChild(createTaggedText("s", rawInput));
+                detail.appendChild(document.createElement("br"));
+                detail.appendChild(document.createTextNode("Richtige Lösung: "));
+                detail.appendChild(createTaggedText("b", correctAnswer));
+                appendAudioBtn(detail);
                 overrideBtn.innerText = "Ausnahme: Doch als richtig werten";
                 overrideBtn.classList.remove("hidden");
                 applyCategoryChange(false);
@@ -671,10 +826,19 @@
         async function saveProgressToSheet(wordObj) {
             setStatus("Speichert...");
             try {
-                await fetch(API_URL, {
+                const res = await fetch(API_URL, {
                     method: "POST",
-                    body: JSON.stringify(wordObj)
+                    body: JSON.stringify({ ...wordObj, token: getSyncToken() })
                 });
+                if (res.status === 401 || res.status === 403) {
+                    handleAuthError();
+                    return;
+                }
+                const data = await res.json().catch(() => null);
+                if (data && data.error) {
+                    handleAuthError(data.error);
+                    return;
+                }
                 setStatus("Synchronisiert ✓");
             } catch (err) {
                 setStatus("Lokal gespeichert (Offline)");
